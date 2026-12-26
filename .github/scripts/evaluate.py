@@ -1,0 +1,92 @@
+"""Run the original and proposed aligners on the same decoder and timestamp heads."""
+import os, platform, importlib.util, time, json
+from pathlib import Path
+import numpy as np
+import mlx.core as mx
+from mlx_audio.stt import load
+from mlx_audio.stt.models.cohere_asr_v2 import alignment
+from mlx_audio.stt.utils import load_audio
+from huggingface_hub import snapshot_download, hf_hub_download
+
+mx.set_default_device(mx.cpu)
+print(platform.platform(), mx.default_device())
+source = Path(os.environ.get("BASE_ALIGN", "original_alignment.py"))
+spec = importlib.util.spec_from_file_location(alignment.__package__+".original_alignment", source)
+base = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(base)
+model_id = "CohereLabs/cohere-transcribe-2.0"
+rev = "e7a14c47621a0b2f905fe22e42f601ac0e218201"
+nano = os.environ["SIZE"] == "nano"
+weights = model_id + ("-nano" if nano else "")
+revision = "d99838e261282b5198596c33d7a106ca66230ff0" if nano else rev
+outdir=Path("evidence")
+outdir.mkdir(exist_ok=True)
+def attempt(f,*args,**kwargs):
+    for i in range(4):
+        try:
+            return f(*args,**kwargs)
+        except Exception as e:
+            if i == 3: raise
+            print("Retrying",type(e).__name__,str(e)[:100])
+            time.sleep(10*(i+1))
+directory=attempt(snapshot_download,weights,revision=revision,allow_patterns=["model.safetensors","*.json","*.jinja"],ignore_patterns=["tests/*"])
+model=load(directory)
+if os.environ.get("USE_FLOAT") == "1":
+    model.set_dtype(mx.float32)
+    mx.eval(model.parameters())
+    mx.clear_cache()
+print(weights,revision,model.model["encoder"].subsampler.layers[0].weight.dtype)
+align=alignment.ReferenceAligner.align_across
+records=[]
+def compare(self,text,language,chunks):
+    ref=base.ReferenceAligner(self.tokenizer,self.window,self.penalty,self.min_duration,self.subsampling_factor,self.hop_duration,self.alignment_tokenizer)
+    start=time.monotonic()
+    old=ref.align_across(text,language,chunks)
+    middle=time.monotonic()
+    new=align(self,text,language,chunks)
+    end=time.monotonic()
+    assert not old[1] and not old[2] and old[1:]==new[1:], (case,old[1:],new[1:])
+    assert old[0] and [w for w,s,e in old[0]]==[w for w,s,e in new[0]]
+    assert all(0<=s<e for _,s,e in new[0])
+    assert all(w[2]<=v[1]+1e-6 for w,v in zip(new[0],new[0][1:]))
+    changes=[(j,p[0],p[1:],q[1:]) for j,(p,q) in enumerate(zip(old[0],new[0])) if p!=q]
+    records.append(dict(case=case,language=language,words=len(old[0]),changes=changes,
+                        original=old[0],updated=new[0],ms=[1e3*(middle-start),1e3*(end-middle)]))
+    if len(chunks)==1:
+        c=chunks[0]
+        words,labels,n=self._alignment_targets(c["text"],language)
+        cols=np.unique(labels+[self.blank])
+        np.savez_compressed(outdir/(case+".npz"),cols=cols,ctc=c["ctc"][:,cols],boundary=c["boundary"],
+            length=c["length"],text=c["text"],timed=json.dumps(old[0]),rms=c["frame_rms"])
+    return new
+alignment.ReferenceAligner.align_across=compare
+def samples():
+    name="ar_eg-1795__row_000336"
+    filename=attempt(hf_hub_download,model_id,filename=f"tests/audio/{name}.wav",revision=rev)
+    x=np.array(load_audio(filename,sr=16000))
+    yield name,"ar",x
+    for position in (26880,27829,35483,42552):
+        for ms in (320,480,960):
+            signal=np.r_[x[:position],np.zeros(ms*16,np.float32),x[position:]]
+            yield f"ar-gap-{position}-{ms}","ar",signal
+for case,language,signal in samples():
+    start=time.monotonic()
+    print("Running",case,language,len(signal)/16000)
+    count=len(records)
+    result=model.generate(signal,language=language,transcript_mode="verbatim",word_timestamps=True)
+    assert not result.alignment_error and not result.unaligned_words and len(records)==count+1
+    words=[w for seg in result.segments for w in seg["words"]]
+    row=records[-1]
+    assert [w["word"] for w in words]==[w for w,s,e in row["original"]]
+    row["text"]=result.text
+    row["elapsed"]=time.monotonic()-start
+    print('Arabic number timing',row['original'][:4],row['updated'][:4])
+    print(case,round(row["elapsed"],2),"sec",len(words),"words",row["changes"],"first",words[0])
+    (outdir/"report.json").write_text(json.dumps(records,ensure_ascii=False,indent=2))
+    if case=="original":
+        assert words[0]["word"]=="هتدور" and abs(words[0]["start"]-12.93)<.15
+        assert all(i==0 for i,*_ in row["changes"])
+    if case in ("muted","cropped"):
+        assert abs(words[0]["start"]+(12 if case=="cropped" else 0)-12.93)<.15
+print("Measured",len(records),"recordings",sum(r["words"] for r in records),"words",sum(len(r["changes"]) for r in records),"changes")
+
