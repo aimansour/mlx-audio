@@ -1,0 +1,64 @@
+name: Check Cohere timing on macOS 26
+on:
+  push:
+    branches: ["ci/cohere-audio-macos26-88022ed"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      SHARD: '0'
+      SHARDS: '1'
+      HF_HUB_DISABLE_XET: '1'
+      HF_HUB_DOWNLOAD_TIMEOUT: '180'
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '3'
+      OMP_NUM_THREADS: '3'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Verify the checkout, audio and unmodified alignment module
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git diff --exit-code 88022ed0380b2e5fa028a3bd9c59902267385c8c -- mlx_audio
+          shasum -a 256 mlx_audio/stt/models/cohere_asr_v2/alignment.py mlx_audio/stt/tests/test_cohere_asr_v2_alignment.py
+          git show 6e451db9e3816ab96111404d11585641b97b0f5d:mlx_audio/stt/models/cohere_asr_v2/alignment.py > original_alignment.py
+          gh api 'repos/aimansour/CrispASR/contents/samples/cohere-arabic-timing.wav?ref=66ec7c778246242918f64242f14bffa0024adc58' --jq .content | python -m base64 -d > cohere-arabic-timing.wav
+          echo '19fd124aed006c0c89a6d80d71eba2f93d2abaf0449641fc13a732a5dee9ee6b  cohere-arabic-timing.wav' | shasum -a 256 -c -
+      - name: Install MLX and audio dependencies
+        id: deps
+        run: |
+          test "$(uname -m)" = arm64
+          python -m pip install -q -e '.[stt]' pytest pytest-asyncio
+      - run: python -m pytest -q mlx_audio/stt/tests/test_cohere_asr_v2*.py
+      - name: Compare both aligners on nano
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        env:
+          SIZE: nano
+        run: python .github/scripts/evaluate.py
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: evidence-macos-26-nano-0
+          path: evidence-nano/
+          retention-days: 14
+      - name: Compare both aligners on 2b
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        env:
+          SIZE: 2b
+        run: python .github/scripts/evaluate.py
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: evidence-macos-26-2b-0
+          path: evidence-2b/
+          retention-days: 14
