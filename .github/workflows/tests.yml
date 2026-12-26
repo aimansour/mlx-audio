@@ -1,12 +1,9 @@
-name: Tests and Checks
-
+name: Run MLX Audio checks on the signed fix
 on:
   push:
-    branches:
-      - main
-  pull_request:
-    branches:
-      - main
+    branches: ["ci/cohere-bounds-88022ed"]
+permissions:
+  contents: read
 
 jobs:
   # Style checks run once
@@ -15,6 +12,9 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
+        with:
+          ref: 88022ed0380b2e5fa028a3bd9c59902267385c8c
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -35,6 +35,9 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: 88022ed0380b2e5fa028a3bd9c59902267385c8c
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
