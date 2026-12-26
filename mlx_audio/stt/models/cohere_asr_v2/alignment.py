@@ -522,12 +522,80 @@ class ReferenceAligner(WordAligner):
         labels = [label for _, word_labels in words for label in word_labels]
         return words, labels, sum(a == b for a, b in pairwise(labels))
 
-    def _align_row_spans(
-        self, labels: list[int], repeats: int, ctc: np.ndarray, length: int
-    ):
+    def _realign_word_spans(self, words, spans, rows):
+        """Keep a word's labels together when the decoder skips an utterance."""
+        # Only reconsider gaps wider than both boundary refinement windows.
+        limit = 2 * self.window // self.subsampling_factor
+        offset = row = base = 0
+        for _, labels in words:
+            first = offset
+            offset += len(labels)
+            if len(labels) < 2 or spans[offset - 1][0] - spans[first][1] <= limit:
+                continue
+            # Global spans count valid CTC frames, excluding each row's padding.
+            while spans[first][0] >= base + len(rows[row]):
+                base += len(rows[row])
+                row += 1
+            if spans[offset - 1][1] <= base + len(rows[row]):
+                spans[first:offset] = self._realign_word(
+                    labels, spans[first:offset], rows[row], base, limit
+                )
+
+    def _realign_word(self, labels, word, row, base, limit):
+        """Compare complete CTC paths within the original word's bounds."""
+        gaps = [
+            (end, start)
+            for (_, end), (start, _) in pairwise(word)
+            if start - end > limit
+        ]
+        if not gaps:
+            return word
+        margin = self.window // self.subsampling_factor
+        starts = [word[0][0]] + [start - margin for _, start in gaps]
+        ends = [end + margin for end, _ in gaps] + [word[-1][1]]
+        candidates = []
+        previous_end = None
+        for start, end in zip(starts, ends):
+            ctc = row[start - base : end - base]
+            try:
+                path = ctc_spans(ctc, labels, self.blank)
+            except ValueError:
+                return word
+            if any(s - e > limit for (_, e), (s, _) in pairwise(path)):
+                return word
+            if previous_end is not None and start + path[0][0] - previous_end <= limit:
+                return word
+            previous_end = start + path[-1][1]
+
+            # Score against the all-blank path so window length cancels out.
+            score = support = 0
+            for label, (s, e) in zip(labels, path):
+                delta = ctc[s:e, label].astype(np.float64) - ctc[s:e, self.blank]
+                score += delta.sum()
+                support += int(np.any(delta > 0))
+            if not np.isfinite(score):
+                return word
+            candidates.append(
+                (score, support, [(start + s, start + e) for s, e in path])
+            )
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        score, support, best = candidates[0]
+        if not support or score == candidates[1][0]:
+            return word
+        # If several paths beat blank, only trust a unique, fully supported winner.
+        if candidates[1][0] > 0 and (
+            support < len(labels) or any(n == len(labels) for _, n, _ in candidates[1:])
+        ):
+            return word
+        return best
+
+    def _align_row_spans(self, words, ctc: np.ndarray, length: int):
         """Return spectrogram-frame spans of the labels, or (None, error)."""
         if ctc.shape[-1] != self.blank + 1:
             raise ValueError("Tokenizer and word timestamp vocabulary do not match")
+        labels = [label for _, ids in words for label in ids]
+        repeats = sum(a == b for a, b in pairwise(labels))
         head_frames = min(len(ctc), -(-length // self.subsampling_factor))
         for split in (1, 2):
             if head_frames * split >= len(labels) + repeats:
@@ -538,6 +606,8 @@ class ReferenceAligner(WordAligner):
                 f"{repeats} adjacent repeats, even with each frame split in two."
             )
         spans = ctc_spans(ctc[:head_frames], labels, self.blank, split=split)
+        if split == 1:
+            self._realign_word_spans(words, spans, [ctc[:head_frames]])
         step = self.subsampling_factor // split
         return [(s * step, e * step) for s, e in spans], None
 
@@ -609,7 +679,6 @@ class ReferenceAligner(WordAligner):
         words = [(word, ids) for word, ids in words if ids]
         if not words:
             return [], [], None
-        labels = [label for _, ids in words for label in ids]
 
         def unaligned_from(first):
             return [
@@ -625,9 +694,8 @@ class ReferenceAligner(WordAligner):
             )
         if len(chunks) == 1:
             chunk = chunks[0]
-            repeats = sum(a == b for a, b in pairwise(labels))
             label_spans, error = self._align_row_spans(
-                labels, repeats, chunk["ctc"], chunk["length"]
+                words, chunk["ctc"], chunk["length"]
             )
             if label_spans is None:
                 return [], unaligned_from(0), error
@@ -648,6 +716,7 @@ class ReferenceAligner(WordAligner):
 
         num_frames = [-(-c["length"] // self.subsampling_factor) for c in chunks]
         lengths = [c["length"] for c in chunks]
+        labels = [label for _, ids in words for label in ids]
         spans = self._align_labels_across_chunks(labels, num_frames, chunks)
         kept_words, kept_labels = [], 0
         for word, word_labels in words:
@@ -656,6 +725,9 @@ class ReferenceAligner(WordAligner):
             kept_words.append((word, word_labels))
             kept_labels += len(word_labels)
         unaligned = unaligned_from(len(kept_words))
+        self._realign_word_spans(
+            kept_words, spans, [c["ctc"][:n] for c, n in zip(chunks, num_frames)]
+        )
         label_spans = self._spectrogram_spans(spans[:kept_labels], lengths, num_frames)
         boundary = np.concatenate([c["boundary"][: c["length"]] for c in chunks])
         timed_rel, error = self._time_words(
@@ -681,9 +753,7 @@ class ReferenceAligner(WordAligner):
     def _local_times(self, chunk, words):
         if not words:
             return []
-        labels = [label for _, ids in words for label in ids]
-        repeats = sum(a == b for a, b in pairwise(labels))
-        spans, _ = self._align_row_spans(labels, repeats, chunk["ctc"], chunk["length"])
+        spans, _ = self._align_row_spans(words, chunk["ctc"], chunk["length"])
         if spans is None:
             return []
         times, _ = self._time_words(words, spans, chunk["boundary"], chunk["length"])

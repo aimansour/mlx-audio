@@ -7,6 +7,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
+from mlx_audio.stt.models.cohere_asr_v2 import alignment
 from mlx_audio.stt.models.cohere_asr_v2.alignment import (
     ReferenceAligner,
     _detect_quiet_spans,
@@ -68,7 +69,7 @@ class FakeAlignmentTok:
 
     def encode(self, text, add_special_tokens=False):
         class Result:
-            ids = {"hello": [8, 9], "world": [3]}.get(text, [7])
+            ids = {"hello": [8, 9], "world": [3], "another": [1, 2, 4]}.get(text, [7])
 
         return Result()
 
@@ -78,6 +79,95 @@ def _ctc_chunk(path):
     for t, c in enumerate(path):
         out[t, c] = 0.0
     return out
+
+
+@pytest.mark.parametrize(
+    "first,expected", [(1, (0.08, 0.32)), (20, (1.60, 1.84)), (39, (3.12, 3.36))]
+)
+@pytest.mark.parametrize("offset", [0.0, 0.13])
+def test_word_across_ctc_gaps(first, expected, offset):
+    # Each label peaks in a different utterance. Only one has the whole word.
+    ctc = np.full((48, 10), -6.0, dtype=np.float32)
+    ctc[:, ALIGNMENT_BLANK] = 0
+    for start in (1, 20, 39):
+        ctc[start + np.arange(3), [1, 2, 4]] = -5
+    ctc[[1, 21, 41], [1, 2, 4]] = -1
+    ctc[first + np.arange(3), [1, 2, 4]] += 3
+    ctc[46, 3] = 8
+    chunk = {
+        "ctc": ctc,
+        "length": 384,
+        "boundary": np.zeros((384, 2)),
+        "offset": offset,
+        "text": "another world",
+    }
+    chunks = [chunk]
+    if offset:
+        # 13 spectrogram frames occupy two CTC frames, with padding.
+        prefix = dict(
+            ctc=ctc[8:10], length=13, boundary=np.zeros((13, 2)), offset=0.0, text=""
+        )
+        chunks.insert(0, prefix)
+    aligner = ReferenceAligner(FakeTok(), alignment_tokenizer=FakeAlignmentTok())
+    timed, missed, error = aligner.align_across(None, "en", chunks)
+    assert not missed and error is None
+    assert timed[0][1:] == pytest.approx((offset + expected[0], offset + expected[1]))
+    assert timed[1][1:] == pytest.approx((offset + 3.68, offset + 3.76))
+
+
+@pytest.mark.parametrize(
+    "scores",
+    [
+        (4, -4, -5, 5),  # Equal path scores.
+        (-1, -4, -4, -2),  # No label beats blank.
+        (6, 1, 2, 7),  # Both locations support the whole word.
+        (3, 1, -2, 8),  # Only the lower-scoring path supports both labels.
+    ],
+)
+def test_ambiguous_word_keeps_anchors(scores):
+    ctc = _ctc_chunk([BLANK] * 22)
+    ctc[[1, 2, 20, 21], [HELLO, WORLD, HELLO, WORLD]] = scores
+    spans = [(1, 2), (21, 22)]
+    ReferenceAligner(FakeTok())._realign_word_spans(
+        [("word", [HELLO, WORLD])], spans, [ctc]
+    )
+    assert spans == [(1, 2), (21, 22)]
+
+
+@pytest.mark.parametrize("second,first_frame", [(-1, 1), (1, 19)])
+def test_repeated_label_evidence(second, first_frame):
+    # The middle blank is required for the repeated label on each side.
+    ctc = _ctc_chunk([BLANK] * 22)
+    ctc[[1, 3, 19, 21], HELLO] = [4, -2, second, 8]
+    spans = [(1, 2), (21, 22)]
+    ReferenceAligner(FakeTok())._realign_word_spans(
+        [("repeat", [HELLO, HELLO])], spans, [ctc]
+    )
+    assert spans == [(first_frame, first_frame + 1), (21, 22)]
+
+
+@pytest.mark.parametrize("gap,cut,calls", [(12, None, 0), (13, None, 2), (20, 8, 0)])
+def test_word_gap_at_window_or_chunk_boundary(gap, cut, calls):
+    ctc = _ctc_chunk([BLANK] * (gap + 3))
+    ctc[[1, 2, -2, -1], [HELLO, WORLD, HELLO, WORLD]] = [3, -5, 2, 8]
+    spans = [(1, 2), (gap + 2, gap + 3)]
+    rows = [ctc] if cut is None else [ctc[:cut], ctc[cut:]]
+    with patch.object(alignment, "ctc_spans", wraps=alignment.ctc_spans) as align:
+        ReferenceAligner(FakeTok())._realign_word_spans(
+            [("word", [HELLO, WORLD])], spans, rows
+        )
+    assert align.call_count == calls
+    # Even with 13 blank frames, the two complete paths are too close.
+    assert spans == [(1, 2), (gap + 2, gap + 3)]
+
+
+def test_too_few_frames_for_one_location_keeps_anchors():
+    ctc = _ctc_chunk([BLANK] * 29)
+    spans = [(1, 2), (21, 22), (23, 24), (25, 26), (27, 28)]
+    ReferenceAligner(FakeTok())._realign_word_spans(
+        [("repeat", [HELLO] * 5)], spans, [ctc]
+    )
+    assert spans == [(1, 2), (21, 22), (23, 24), (25, 26), (27, 28)]
 
 
 def test_two_chunks_silence_separated():
