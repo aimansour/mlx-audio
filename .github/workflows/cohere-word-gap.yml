@@ -10,7 +10,7 @@ jobs:
       fail-fast: false
       matrix:
         model: [nano, 2b]
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 30
     env:
       SIZE: ${{ matrix.model }}
@@ -30,7 +30,7 @@ jobs:
         run: |
           gh api 'repos/aimansour/CrispASR/contents/samples/cohere-arabic-timing.wav?ref=66ec7c778246242918f64242f14bffa0024adc58' --jq .content | base64 -D > cohere-arabic-timing.wav
           echo '19fd124aed006c0c89a6d80d71eba2f93d2abaf0449641fc13a732a5dee9ee6b  cohere-arabic-timing.wav' | shasum -a 256 -c -
-      - run: python -m pip install -q -e '.[stt]' pytest
+      - run: python -m pip install -q -e '.[stt]' pytest pytest-asyncio
       - run: python -m pytest -q mlx_audio/stt/tests/test_cohere_asr_v2*.py
       - name: Measure timestamps on the original recording and controls
         run: python .github/scripts/measure_timing.py
